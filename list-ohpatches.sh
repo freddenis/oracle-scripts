@@ -19,10 +19,14 @@
 #
 # More info and git repo: https://bit.ly/3oID4Gs -- https://github.com/freddenis/oracle-scripts
 #
-# The current script version is 20211115
+# The current script version is 20261130
 #
 # History :
 #
+# 20261130 - Aidin       - Exascale / ASM-less GI support:
+#                          GI home now read from crs_home in olr.loc (/etc/oracle/olr.loc) instead of ASM + oraenv
+#                          GI home is checked even if it is not in oratab (Exascale has no +ASM entry)
+#                          Node list taken from \${CRS_HOME}/bin/olsnodes; legacy ASM/oraenv method kept as fallback
 # 20211115 - Fred Denis - A nice checkmark (or an "ok" if your terminal is not utf8) when a patch is installed to replace the green x
 #                         Short options only for AIX as AIX getopt does not support long options (. . .)
 #                         Short options can also be forced with export SHORT_OPTIONS="True"
@@ -85,9 +89,11 @@ END
     cat << END
     $(basename $0) Based on oratab, show nice tables of the installed and/or missing patches for some GI/DB Oracle Homes
                    You can then quickly find a missing patch across a RAC system
-    $(basename $0) will by default check all the nodes of a cluster (based on olsnodes) which requires ASM to be running
-                   and oraenv to be working with the ASM aslias defined in oratab; If you have no ASM alias in oratab,
-                   you may suffer from https://unknowndba.blogspot.com/2019/01/lost-entries-in-oratab-after-gi-122.html
+    $(basename $0) will by default check all the nodes of a cluster (based on olsnodes from the GI home)
+                   The GI home is read from crs_home in ${OLR_LOC:-/etc/oracle/olr.loc} (works with Exascale / no ASM);
+                   you can override it with export CRS_HOME=/path/to/grid. If it cannot be found, the old method
+                   (ASM pmon + oraenv) is tried; if nothing works, use -g or -c to give the node list
+    $(basename $0) checks the GI home from olr.loc even if it is not defined in oratab
                    You can specify a comma separated list of host or a file containing one host per line 
     $(basename $0) by default checks all the homes defined in oratab, you can use --grep/--home and --ungrep/--ignore to limit your home selection (see examples below)
     $(basename $0) relies on opatch lspatches which must run as oracle user (and not root); if the script is started as root,
@@ -128,15 +134,19 @@ OS=$(uname)
 case ${OS} in
         SunOS)
                     ORATAB=/var/opt/oracle/oratab
+                   OLR_LOC=${OLR_LOC:-/var/opt/oracle/olr.loc}
                        AWK=/usr/bin/gawk                        ;;
         Linux)
                     ORATAB=/etc/oratab
+                   OLR_LOC=${OLR_LOC:-/etc/oracle/olr.loc}
                        AWK=`which awk`                          ;;
         HP-UX)
                     ORATAB=/etc/oratab
+                   OLR_LOC=${OLR_LOC:-/etc/oracle/olr.loc}
                        AWK=`which awk`                          ;;
         AIX)
                     ORATAB=/etc/oratab
+                   OLR_LOC=${OLR_LOC:-/etc/oracle/olr.loc}
                        AWK=`which awk`                          
              SHORT_OPTIONS="True"                               ;;
         *)          echo "Unsupported OS, cannot continue."
@@ -192,20 +202,42 @@ if [[ $(id -u) -eq 0 ]]; then                    # We are root
         exit 122
     fi
 fi
-if [[ ! -f "${ORATAB}" ]]; then
-    printf "\033[1;31m%s\033[m\n" "$($TS) [ERROR] Cannot find ${ORATAB}; cannot continue." >&2
-    exit 123
-fi
 if [[ ! -f "${AWK}" ]]; then
     printf "\033[1;31m%s\033[m\n" "$($TS) [ERROR] Cannot find a modern versin of awk; cannot continue." >&2
     exit 124
 fi
 #
+# GI home: from CRS_HOME env if set, otherwise from crs_home= in olr.loc (no ASM needed, works on Exascale)
+#
+if [[ -z "${CRS_HOME}" ]] && [[ -r "${OLR_LOC}" ]]; then
+    CRS_HOME=$(${AWK} -F"=" '$1 ~ /^[ \t]*crs_home[ \t]*$/ {gsub(/[ \t\r]/, "", $2); print $2; exit}' "${OLR_LOC}")
+fi
+CRS_HOME=$(echo "${CRS_HOME}" | sed 's:/*$::')
+if [[ -n "${CRS_HOME}" ]] && [[ ! -d "${CRS_HOME}" ]]; then
+    printf "\033[1;33m%s\033[m\n" "$($TS) [WARNING] GI home ${CRS_HOME} (from ${OLR_LOC}) does not exist; ignoring it." >&2
+    CRS_HOME=""
+fi
+if [[ ! -f "${ORATAB}" ]] && [[ -z "${CRS_HOME}" ]]; then
+    printf "\033[1;31m%s\033[m\n" "$($TS) [ERROR] Cannot find ${ORATAB} nor a GI home in ${OLR_LOC}; cannot continue." >&2
+    exit 123
+fi
+#
+# List of homes = oratab homes + GI home from olr.loc, filtered by --grep / --ungrep, deduplicated
+# The GI home is added as a "GI:<home>:N" line so --grep / --ungrep behave like for oratab lines
+#
+list_homes() {
+    {
+        [[ -f "${ORATAB}" ]] && cat "${ORATAB}" | grep -v "^#" | grep -v "^$" | grep -v agent
+        [[ -n "${CRS_HOME}" ]] && echo "GI:${CRS_HOME}:N"
+    } | grep -- "${GREP}" | grep -v -- "${UNGREP}" | ${AWK} -F":" '{sub(/\/+$/, "", $2); if ($2 != "") print $2}' | sort -u
+}
+#
 # Show Homes only if -s option specified
 #
 if [[ "${SHOW_HOMES}" == "True" ]]; then
-    printf "\n\033[1;37m%-8s\033[m\n\n" "ORACLE_HOMEs in ${ORATAB}:"                    ;
-    cat ${ORATAB} | grep -v "^#" | grep -v "^$" | grep -v agent | ${AWK} 'BEGIN {FS=":"} { printf("\t%s\n", $2)}' | grep ${GREP} | grep -v ${UNGREP} | sort | uniq
+    printf "\n\033[1;37m%-8s\033[m\n\n" "ORACLE_HOMEs in ${ORATAB} + GI home from ${OLR_LOC}:"    ;
+    [[ -n "${CRS_HOME}" ]] && printf "\t%s\n" "(GI home: ${CRS_HOME})"
+    list_homes | ${AWK} '{ printf("\t%s\n", $0)}'
     printf "\n"
     exit 0
 fi
@@ -213,12 +245,19 @@ if [[ -z "${HOSTS}" ]]; then           # HOSTS is empty, -c option not provided
     if [[ -f "${GROUP}" ]]; then       # Group file exists, we make it a comma separated list
         HOSTS=$(cat "${GROUP}" | grep -v "^$" | grep -v "^#" | ${AWK} '{printf("%s,", $1)}' | sed s'/,$//')
     else                               # No group file nor hosts lists, lets get the node list from olsnodes
-        . oraenv <<< $(ps -ef | grep pmon | grep asm | awk '{print $NF}' | sed s'/.*+/+/') > /dev/null 2>&1
-        if [ $? -ne 0 ]; then
-            printf "\033[1;31m%s\033[m\n" "$($TS) [ERROR] ASM does not seem to be running and/or oraenv not working so we cannot guess the node list; please use -g or -c to specify a node list then and restart." >&2
+        if [[ -n "${CRS_HOME}" ]] && [[ -x "${CRS_HOME}/bin/olsnodes" ]]; then     # GI home from olr.loc (Exascale friendly)
+            HOSTS=$(ORACLE_HOME="${CRS_HOME}" "${CRS_HOME}/bin/olsnodes" 2>/dev/null | ${AWK} 'NF {printf ("%s,",$1)}' | sed s'/,$//')
+        fi
+        if [[ -z "${HOSTS}" ]]; then   # Fallback: legacy method with ASM pmon + oraenv
+            ASM_SID=$(ps -ef | grep "[a]sm_pmon_" | awk '{print $NF}' | sed s'/.*+/+/' | head -1)
+            if [[ -n "${ASM_SID}" ]]; then
+                ORAENV_ASK=NO; ORACLE_SID="${ASM_SID}"
+                . oraenv > /dev/null 2>&1 < /dev/null && HOSTS=$(olsnodes 2>/dev/null | ${AWK} 'NF {printf ("%s,",$1)}' | sed s'/,$//')
+            fi
+        fi
+        if [[ -z "${HOSTS}" ]]; then
+            printf "\033[1;31m%s\033[m\n" "$($TS) [ERROR] Could not get the node list from olsnodes (GI home from ${OLR_LOC}: ${CRS_HOME:-not found}; CRS down?); please use -g or -c to specify a node list and restart." >&2
             exit 125
-        else                           # ASM env all set, lets get the nodes list automatically
-            HOSTS=$($(which olsnodes) | ${AWK} '{printf ("%s,",$1)}' | sed s'/,$//')
         fi
     fi
 fi
@@ -228,7 +267,7 @@ fi
 TEMP2=$(mktemp)
 printf "\033[1;36m%s\033[m\n" "$($TS) [INFO] Starting collecting GI/OH patch information"
 printf "\033[1;33m%s\033[m\n" "$($TS) [WARNING] It may be a bit slow if you have many nodes and patches as opatch lspatches is slow"
-for OH in $(cat ${ORATAB} | grep -v "^#" | grep -v "^$" | grep -v agent | grep ${GREP} | grep -v ${UNGREP} | awk 'BEGIN {FS=":"} {print $2}'| sort | uniq); do
+for OH in $(list_homes); do
     if [[ -f "${OH}/OPatch/opatch" ]] && [[ -x "${OH}/OPatch/opatch" ]]; then
         TEMP=$(mktemp)
         [[ $(id -u) -eq 0 ]] && chmod 777 "${TEMP}"
