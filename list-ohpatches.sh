@@ -26,7 +26,8 @@
 # 20261130 - Aidin       - Exascale / ASM-less GI support:
 #                          GI home now read from crs_home in olr.loc (/etc/oracle/olr.loc) instead of ASM + oraenv
 #                          GI home is checked even if it is not in oratab (Exascale has no +ASM entry)
-#                          Node list taken from \${CRS_HOME}/bin/olsnodes; legacy ASM/oraenv method kept as fallback
+#                          Node list taken from ${CRS_HOME}/bin/olsnodes; legacy ASM/oraenv method kept as fallback
+#                          Fixed -G short option (declared as a second g:) and inherited ${TEMP} removed by cleanup
 # 20211115 - Fred Denis - A nice checkmark (or an "ok" if your terminal is not utf8) when a patch is installed to replace the green x
 #                         Short options only for AIX as AIX getopt does not support long options (. . .)
 #                         Short options can also be forced with export SHORT_OPTIONS="True"
@@ -42,6 +43,8 @@ set -o pipefail
  UNGREP="nothing_to_ungrep_unless_v_option_is_used$$"       # What we don't grep (grep -v)  -- default is nothing
    COLS=$(tput cols)                                        # Size of the screen
  ORACLE="oracle"                                            # User to run opatch lspatches if script ran as root
+   TEMP=""                                                  # Tempfiles -- reset so cleanup never removes an inherited ${TEMP} (e.g. TEMP=/tmp)
+  TEMP2=""
 # If UTF8, we show a nice checkmark when a patch is here, if not, a simple "ok"
 if [[ $(locale charmap) == "UTF-8" ]]; then
     CHECKMARK="True"
@@ -156,7 +159,7 @@ esac
 # Options -- long and short, short only for AIX as AIX getopt does not support long options (. . .)
 #
 if [[ "${SHORT_OPTIONS}" != "True" ]]; then
-    SHORT="g:,c:,g:,v:,u:,sh"
+    SHORT="g:,c:,G:,v:,u:,sh"
      LONG="groupfile:,commalist:,hosts:,grep:,oh:,home:,ungrep:,ignore:,oracleuser:,showhomes,help"
     # Check if the specified options are good
     options=$(getopt -a --longoptions "${LONG}" --options "${SHORT}" -n "$0" -- "$@")
